@@ -3,7 +3,9 @@ using System.Text;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Threading;
 using MihaZupan.Dns;
 using MihaZupan.Enums;
 
@@ -126,9 +128,43 @@ namespace MihaZupan
             }
             catch { StopInternalServer(); }
 
-            if (clientSocket != null)
-                HandleRequest(clientSocket);
+            if (clientSocket == null)
+                return;
+
+            // The handshake blocks (an idle browser connection sends nothing for minutes, a SOCKS server may take long to
+            // connect). On the thread pool that used up every thread while the tunnel was slow, and with them everything
+            // else in the process that needs the pool, so it gets its own thread.
+            try
+            {
+                new Thread(() => HandleRequest(clientSocket), 256 * 1024) { IsBackground = true, Name = "HTTP proxy handshake" }.Start();
+            }
+            catch
+            {
+                clientSocket.TryDispose();
+            }
         }
+
+        /// <summary>How long a client may take to send its request, and the SOCKS5 proxy to answer each step.</summary>
+        private const int HandshakeTimeoutMs = 60000;
+
+        /// <summary>Sockets of requests and relays in progress, closed by <see cref="StopInternalServer"/>.</summary>
+        private readonly ConcurrentDictionary<Socket, bool> OpenSockets = new ConcurrentDictionary<Socket, bool>();
+
+        private void Track(Socket socket)
+        {
+            socket.ReceiveTimeout = HandshakeTimeoutMs;
+            socket.SendTimeout = HandshakeTimeoutMs;
+            OpenSockets[socket] = true;
+            if (Stopped)
+                socket.TryDispose();
+        }
+
+        private void Untrack(Socket socket)
+        {
+            if (socket != null)
+                OpenSockets.TryRemove(socket, out _);
+        }
+
         private void HandleRequest(Socket clientSocket)
         {
             Socket socks5Socket = null;
@@ -136,11 +172,13 @@ namespace MihaZupan
 
             try
             {
+                Track(clientSocket);
                 if (TryReadTarget(clientSocket, out string hostname, out int port, out string httpVersion, out bool connect, out string request, out byte[] overRead))
                 {
                     try
                     {
                         socks5Socket = CreateSocket();
+                        Track(socks5Socket);
                         socks5Socket.Connect(dnsResolver.TryResolve(ProxyList[0].Hostname), ProxyList[0].Port);
                     }
                     catch (SocketException ex)
@@ -212,10 +250,17 @@ namespace MihaZupan
             {
                 if (success)
                 {
-                    SocketRelay.RelayBiDirectionally(socks5Socket, clientSocket);
+                    Socket upstream = socks5Socket;
+                    SocketRelay.RelayBiDirectionally(upstream, clientSocket, () =>
+                    {
+                        Untrack(upstream);
+                        Untrack(clientSocket);
+                    });
                 }
                 else
                 {
+                    Untrack(clientSocket);
+                    Untrack(socks5Socket);
                     clientSocket.TryDispose();
                     socks5Socket.TryDispose();
                 }
@@ -403,12 +448,14 @@ namespace MihaZupan
         private static Socket CreateSocket()
             => new Socket(SocketType.Stream, ProtocolType.Tcp);
 
-        private bool Stopped = false;
+        private volatile bool Stopped = false;
         public void StopInternalServer()
         {
             if (Stopped) return;
             Stopped = true;
             InternalServerSocket.Close();
+            foreach (Socket socket in OpenSockets.Keys)
+                socket.TryDispose();
         }
     }
 }

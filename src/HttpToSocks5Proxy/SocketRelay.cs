@@ -1,4 +1,5 @@
-﻿using System.Net.Sockets;
+﻿using System;
+using System.Net.Sockets;
 using System.Threading.Tasks;
 
 namespace MihaZupan
@@ -14,6 +15,7 @@ namespace MihaZupan
         private int SendingOffset;
 
         public SocketRelay Other;
+        private Action Closed;
         private bool Disposed = false;
         private bool ShouldDispose = false;
 
@@ -46,6 +48,7 @@ namespace MihaZupan
 
             Other.ShouldDispose = true;
             Other = null;
+            Closed?.Invoke();
 
             Source.TryDispose();
             Target.TryDispose();
@@ -81,7 +84,7 @@ namespace MihaZupan
                     {
                         if (SendingOffset == -1)
                         {
-                            Received = RecSAEA.BytesTransferred;
+                            Received = RecSAEA.SocketError == SocketError.Success ? RecSAEA.BytesTransferred : 0;
                             SendingOffset = 0;
 
                             if (Received == 0)
@@ -92,6 +95,13 @@ namespace MihaZupan
                         }
                         else
                         {
+                            // A failed send completes synchronously with 0 bytes: without this check the loop sent the
+                            // same bytes again forever, one thread at 100% CPU per connection the other side had reset.
+                            if (SendSAEA.SocketError != SocketError.Success || SendSAEA.BytesTransferred <= 0)
+                            {
+                                ShouldDispose = true;
+                                continue;
+                            }
                             SendingOffset += SendSAEA.BytesTransferred;
                         }
 
@@ -118,13 +128,15 @@ namespace MihaZupan
             relay.Process();
         }
 
-        public static void RelayBiDirectionally(Socket s1, Socket s2)
+        /// <param name="closed">Called (once per direction) when the relay has closed the sockets.</param>
+        public static void RelayBiDirectionally(Socket s1, Socket s2, Action closed = null)
         {
             var relayOne = new SocketRelay(s1, s2);
             var relayTwo = new SocketRelay(s2, s1);
 
             relayOne.Other = relayTwo;
             relayTwo.Other = relayOne;
+            relayOne.Closed = relayTwo.Closed = closed;
 
             Task.Run(relayOne.Process);
             Task.Run(relayTwo.Process);
